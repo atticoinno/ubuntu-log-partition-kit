@@ -1,0 +1,7 @@
+# These run on Linux — keep Unix line endings regardless of checkout OS.
+*.sh            text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+*.tf            text eol=lf
+logrotate/*     text eol=lf
+systemd/*       text eol=lf
