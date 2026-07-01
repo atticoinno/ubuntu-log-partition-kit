@@ -1,0 +1,19 @@
+# /etc/logrotate.d/myapp
+# Bound your app's logs to a predictable, forecastable footprint.
+# Worst-case footprint ≈ daily volume × rotate count × compression ratio.
+
+/var/log/myapp/*.log {
+    daily            # rotate every day
+    rotate 14        # keep 14 days of history — tune for compliance/capacity
+    compress         # gzip rotated logs (~90% smaller)
+    delaycompress    # keep yesterday's log uncompressed for easy tailing
+    missingok        # don't error if the log doesn't exist yet
+    notifempty       # skip rotation when the log is empty
+    create 0640 root adm
+    sharedscripts
+    postrotate
+        # Tell the service to reopen its log file after rotation.
+        # Replace with your app's reload signal (or `systemctl reload myapp`).
+        [ -f /run/myapp.pid ] && kill -USR1 "$(cat /run/myapp.pid)" || true
+    endscript
+}

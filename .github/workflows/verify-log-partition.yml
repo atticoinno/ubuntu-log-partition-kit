@@ -1,0 +1,40 @@
+name: verify-log-partition
+
+# Enforce the invariant in CI: an image/host is only good if /var/log is its
+# own mount, rotation is configured, and there's headroom. Wire this into the
+# job that boots or provisions your image before you promote it.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint shell scripts
+        run: |
+          sudo apt-get update && sudo apt-get install -y shellcheck
+          shellcheck ci/check-log-mount.sh scripts/migrate-var-log.sh
+
+  mount-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # In a real pipeline you'd run this against your freshly-provisioned
+      # image/VM. Here we simulate a dedicated /var/log mount via a loopback
+      # device so the check has something valid to assert against.
+      - name: Simulate a dedicated /var/log volume
+        run: |
+          sudo truncate -s 512M /tmp/varlog.img
+          sudo mkfs.ext4 -L varlog /tmp/varlog.img
+          sudo mkdir -p /mnt/varlog
+          sudo mount -o loop /tmp/varlog.img /mnt/varlog
+          echo "LABEL=varlog /mnt/varlog ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
+          sudo mkdir -p /etc/systemd/journald.conf.d
+          sudo cp systemd/journald-size.conf /etc/systemd/journald.conf.d/00-size.conf
+          sudo cp logrotate/myapp /etc/logrotate.d/myapp
+      - name: Run the mount check
+        run: sudo MOUNT=/mnt/varlog ./ci/check-log-mount.sh

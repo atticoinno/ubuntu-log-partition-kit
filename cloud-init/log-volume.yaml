@@ -1,0 +1,72 @@
+#cloud-config
+# Format and mount a dedicated /var/log volume on first boot.
+#
+# Assumes a SECOND disk is attached (see ../terraform/main.tf). We resolve the
+# device by picking the attached disk that is NOT the root disk, so this stays
+# robust across clouds where names differ (/dev/sdb, /dev/nvme1n1, /dev/xvdf).
+#
+# Existing logs written before the mount are preserved (copied into the new
+# volume) so nothing is lost on hosts that logged during early boot.
+
+write_files:
+  - path: /usr/local/sbin/setup-var-log.sh
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      MOUNT=/var/log
+      LABEL=varlog
+
+      # Already a separate mount? Nothing to do (idempotent).
+      if mountpoint -q "$MOUNT"; then
+        echo "setup-var-log: $MOUNT is already a mount point; skipping."
+        exit 0
+      fi
+
+      # Find the first unmounted, unpartitioned whole disk that is not root.
+      ROOT_DISK=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)" | head -n1)
+      TARGET=""
+      for dev in $(lsblk -dpno NAME,TYPE | awk '$2=="disk"{print $1}'); do
+        base=$(basename "$dev")
+        [ "$base" = "$ROOT_DISK" ] && continue
+        # skip disks that already have partitions/filesystems in use
+        if [ -z "$(lsblk -no MOUNTPOINT "$dev" | tr -d '[:space:]')" ]; then
+          TARGET="$dev"
+          break
+        fi
+      done
+
+      if [ -z "$TARGET" ]; then
+        echo "setup-var-log: no spare disk found; leaving /var/log on root." >&2
+        exit 0
+      fi
+
+      echo "setup-var-log: using $TARGET for $MOUNT"
+
+      # Make a filesystem only if the disk is blank.
+      if ! blkid "$TARGET" >/dev/null 2>&1; then
+        mkfs.ext4 -L "$LABEL" "$TARGET"
+      fi
+
+      # Preserve any logs already written to the root filesystem.
+      TMP=$(mktemp -d)
+      mount "$TARGET" "$TMP"
+      if [ -d "$MOUNT" ]; then
+        cp -a "$MOUNT/." "$TMP/" 2>/dev/null || true
+      fi
+      umount "$TMP"
+      rmdir "$TMP"
+
+      # Persist the mount and mount it now.
+      if ! grep -q "LABEL=$LABEL" /etc/fstab; then
+        echo "LABEL=$LABEL  $MOUNT  ext4  defaults,noatime,nofail  0  2" >> /etc/fstab
+      fi
+      mount "$MOUNT"
+
+      # journald needs a nudge to reopen its files under the new mount.
+      systemctl kill --signal=SIGUSR1 systemd-journald 2>/dev/null || true
+      echo "setup-var-log: done."
+
+runcmd:
+  - [ /usr/local/sbin/setup-var-log.sh ]

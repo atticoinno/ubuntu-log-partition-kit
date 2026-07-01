@@ -1,0 +1,85 @@
+---
+# Give an already-running Ubuntu host a dedicated /var/log volume + rotation.
+#
+# Usage:
+#   ansible-playbook -i inventory ansible/log-partition.yml \
+#     -e log_device=/dev/nvme1n1 -e log_size_gb=20
+#
+# Safe to re-run (idempotent). It preserves existing logs and will refuse to
+# reformat a device that already carries a filesystem unless force_format=true.
+
+- name: Isolate and rotate /var/log
+  hosts: all
+  become: true
+
+  vars:
+    log_device: /dev/nvme1n1     # override per host/group
+    log_label: varlog
+    force_format: false
+
+  tasks:
+    - name: Check whether /var/log is already its own mount
+      ansible.builtin.command: mountpoint -q /var/log
+      register: already_mounted
+      changed_when: false
+      failed_when: false
+
+    - name: Detect existing filesystem on the target device
+      ansible.builtin.command: "blkid {{ log_device }}"
+      register: existing_fs
+      changed_when: false
+      failed_when: false
+
+    - name: Create ext4 filesystem on the log device
+      community.general.filesystem:
+        fstype: ext4
+        dev: "{{ log_device }}"
+        opts: "-L {{ log_label }}"
+        force: "{{ force_format }}"
+      when: already_mounted.rc != 0 and (existing_fs.rc != 0 or force_format)
+
+    - name: Stage current logs, mount new volume, restore logs
+      when: already_mounted.rc != 0
+      block:
+        - name: Copy existing /var/log aside
+          ansible.builtin.command: cp -a /var/log/. /var/log.bak/
+          args:
+            creates: /var/log.bak
+
+        - name: Add persistent fstab entry for /var/log
+          ansible.posix.mount:
+            path: /var/log
+            src: "LABEL={{ log_label }}"
+            fstype: ext4
+            opts: defaults,noatime,nofail
+            state: mounted
+
+        - name: Restore logs onto the new volume
+          ansible.builtin.command: cp -an /var/log.bak/. /var/log/
+          args:
+            removes: /var/log.bak
+          notify: Restart journald
+
+  handlers:
+    - name: Restart journald
+      ansible.builtin.systemd:
+        name: systemd-journald
+        state: restarted
+
+  post_tasks:
+    - name: Install logrotate policy
+      ansible.builtin.copy:
+        src: ../logrotate/myapp
+        dest: /etc/logrotate.d/myapp
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Cap the systemd journal size
+      ansible.builtin.copy:
+        src: ../systemd/journald-size.conf
+        dest: /etc/systemd/journald.conf.d/00-size.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart journald
